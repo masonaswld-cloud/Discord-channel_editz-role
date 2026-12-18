@@ -1,12 +1,23 @@
+
 const express = require("express");
-const { Client, GatewayIntentBits } = require("discord.js");
+const {
+  Client,
+  GatewayIntentBits,
+  PermissionsBitField
+} = require("discord.js");
 
 const app = express();
-app.use(express.json());
+
+app.use(express.json({ limit: "10kb" }));
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.API_KEY;
 const BOT_TOKEN = process.env.BOT_TOKEN;
+
+if (!API_KEY || !BOT_TOKEN) {
+  console.error("Missing API_KEY or BOT_TOKEN environment variable.");
+  process.exit(1);
+}
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds]
@@ -26,20 +37,32 @@ const permissions = {
   add_reactions: "AddReactions"
 };
 
+const isSnowflake = value =>
+  typeof value === "string" && /^\d{17,20}$/.test(value);
+
 app.get("/", (req, res) => {
   res.json({
     ok: true,
     name: "Discord Channel Permission API",
-    version: "4.0.0"
+    version: "5.0.0",
+    status: client.isReady() ? "online" : "connecting"
   });
 });
 
 app.post("/edit-channel-permission", async (req, res) => {
   try {
+    // API authentication
     if (req.headers["x-api-key"] !== API_KEY) {
       return res.status(401).json({
         ok: false,
-        error: "Unauthorized."
+        error: "Invalid API key."
+      });
+    }
+
+    if (!client.isReady()) {
+      return res.status(503).json({
+        ok: false,
+        error: "Discord bot is not ready."
       });
     }
 
@@ -52,15 +75,28 @@ app.post("/edit-channel-permission", async (req, res) => {
       permission4,
       permission5,
       action
-    } = req.body;
+    } = req.body || {};
 
-    if (!channel_id || !role_id || !permission || !action) {
+    // Validate IDs
+    if (!isSnowflake(channel_id) || !isSnowflake(role_id)) {
       return res.status(400).json({
         ok: false,
-        error: "Channel, role, permission1 and action are required."
+        error: "Invalid channel_id or role_id."
       });
     }
 
+    // Validate action
+    const selectedAction =
+      typeof action === "string" ? action.trim().toLowerCase() : "";
+
+    if (!["allow", "deny", "reset"].includes(selectedAction)) {
+      return res.status(400).json({
+        ok: false,
+        error: "Action must be allow, deny, or reset."
+      });
+    }
+
+    // Collect permissions
     const selected = [
       permission,
       permission2,
@@ -68,72 +104,119 @@ app.post("/edit-channel-permission", async (req, res) => {
       permission4,
       permission5
     ]
-      .filter(p => typeof p === "string" && p.trim() !== "")
+      .filter(p => typeof p === "string" && p.trim())
       .map(p => p.trim().toLowerCase());
 
     const unique = [...new Set(selected)];
 
-    if (!["allow", "deny", "reset"].includes(action)) {
+    if (unique.length === 0) {
       return res.status(400).json({
         ok: false,
-        error: "Invalid action."
+        error: "At least one permission is required."
       });
     }
 
-    const flags = {};
-
+    // Validate permissions
     for (const perm of unique) {
       if (!permissions[perm]) {
         return res.status(400).json({
           ok: false,
-          error: `Invalid permission: ${perm}`
+          error: `Invalid permission: ${perm}`,
+          available_permissions: Object.keys(permissions)
         });
       }
-
-      flags[permissions[perm]] =
-        action === "allow" ? true :
-        action === "deny" ? false :
-        null;
     }
 
+    // Fetch channel
     const channel = await client.channels.fetch(channel_id);
 
-    if (!channel || !channel.permissionOverwrites) {
+    if (!channel || !channel.guild || !channel.permissionOverwrites) {
       return res.status(404).json({
         ok: false,
         error: "Channel not found or unsupported."
       });
     }
 
-    await channel.permissionOverwrites.edit(role_id, flags, {
+    // Fetch role
+    const role = await channel.guild.roles.fetch(role_id);
+
+    if (!role) {
+      return res.status(404).json({
+        ok: false,
+        error: "Role not found in this server."
+      });
+    }
+
+    // Check bot permissions
+    const botMember = await channel.guild.members.fetch(client.user.id);
+
+    if (!botMember.permissionsIn(channel).has(
+      PermissionsBitField.Flags.ManageRoles
+    )) {
+      return res.status(403).json({
+        ok: false,
+        error: "Bot needs Manage Roles permission in this channel."
+      });
+    }
+
+    // Build permission changes
+    const flags = {};
+
+    for (const perm of unique) {
+      flags[permissions[perm]] =
+        selectedAction === "allow" ? true :
+        selectedAction === "deny" ? false :
+        null;
+    }
+
+    // Apply changes
+    await channel.permissionOverwrites.edit(role, flags, {
       reason: "Permission update through API"
     });
 
     return res.json({
       ok: true,
-      message: "Channel permissions updated.",
-      channel_id,
-      role_id,
+      message: "Channel permissions updated successfully.",
+      channel_id: channel.id,
+      role_id: role.id,
+      role_name: role.name,
       permissions: unique,
-      action
+      action: selectedAction
     });
 
   } catch (error) {
-    console.error(error);
+    console.error("Permission API Error:", error);
 
-    return res.status(500).json({
+    const status =
+      error.code === 50013 ? 403 :
+      error.code === 10003 ? 404 :
+      error.code === 10011 ? 404 :
+      500;
+
+    return res.status(status).json({
       ok: false,
-      error: error.message
+      error:
+        error.code === 50013
+          ? "Discord denied this action. Check the bot's permissions and role hierarchy."
+          : error.message || "Internal server error.",
+      discord_code: error.code || null
     });
   }
 });
 
-client.once("ready", () => {
-  console.log(`Bot logged in as ${client.user.tag}`);
-});
+// Start API only after Discord connects
+async function start() {
+  try {
+    await client.login(BOT_TOKEN);
 
-client.login(BOT_TOKEN);
+    app.listen(PORT, () => {
+      console.log(`API running on port ${PORT}`);
+      console.log(`Bot logged in as ${client.user.tag}`);
+    });
+  } catch (error) {
+    console.error("Startup failed:", error);
+    process.exit(1);
+  }
+}
 
-app.listen(PORT, () => {
-  console.log(`API running on port ${PORT}`);
-});
+start();
